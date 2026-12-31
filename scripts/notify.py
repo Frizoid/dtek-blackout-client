@@ -296,20 +296,10 @@ class BrowserDtekClient:
     async def __aexit__(self, *exc_info: Any) -> None:
         await self._stack.aclose()
 
-    async def get_home_num(self, city: str, street: str) -> HomeNumResponse:
+    async def _call(self, form: dict[str, str]) -> Any:
+        """POST one AJAX form from inside the page; return the decoded JSON payload."""
         from urllib.parse import urlencode
 
-        from dtek_client.const import FORCE_UPDATE_FACT, METHOD_GET_HOME_NUM
-
-        form = {
-            "method": METHOD_GET_HOME_NUM,
-            "data[0][name]": "city",
-            "data[0][value]": city,
-            "data[1][name]": "street",
-            "data[1][value]": street,
-            "data[2][name]": "updateFact",
-            "data[2][value]": FORCE_UPDATE_FACT,
-        }
         result = await self._page.evaluate(
             _FETCH_JS,
             {"url": f"{self._base_url}/ua/ajax", "body": urlencode(form), "csrf": self._csrf or ""},
@@ -320,12 +310,86 @@ class BrowserDtekClient:
         if status >= 400:
             raise RuntimeError(f"DTEK AJAX HTTP {status} (browser mode): {text[:120]}")
         try:
-            payload = json.loads(text)
+            return json.loads(text)
         except ValueError as exc:
             raise RuntimeError(f"DTEK AJAX returned non-JSON: {text[:120]}") from exc
+
+    @staticmethod
+    def _home_num_form(city: str, street: str) -> dict[str, str]:
+        from dtek_client.const import FORCE_UPDATE_FACT, METHOD_GET_HOME_NUM
+
+        return {
+            "method": METHOD_GET_HOME_NUM,
+            "data[0][name]": "city",
+            "data[0][value]": city,
+            "data[1][name]": "street",
+            "data[1][value]": street,
+            "data[2][name]": "updateFact",
+            "data[2][value]": FORCE_UPDATE_FACT,
+        }
+
+    async def get_home_num(self, city: str, street: str) -> HomeNumResponse:
+        payload = await self._call(self._home_num_form(city, street))
         if isinstance(payload, dict) and payload.get("result") is False:
-            raise RuntimeError("DTEK AJAX returned result=false.")
+            # Usually "street not found": the exact spelling on the site differs (quotes etc.).
+            streets_raw = await self._call({"method": "getStreets"})
+            names = extract_streets(streets_raw, city)
+            canonical = resolve_street(names, street)
+            if canonical and canonical != street:
+                print(f"Street name taken from the DTEK list: {canonical!r}", flush=True)
+                payload = await self._call(self._home_num_form(city, canonical))
+            elif not canonical:
+                close = suggest_streets(names, street)
+                hint = f" Closest names on the site: {close}" if close else " City/street list is empty."
+                raise RuntimeError(f"Street not found on DTEK site.{hint}")
+        if isinstance(payload, dict) and payload.get("result") is False:
+            raise RuntimeError(f"DTEK AJAX returned result=false: {str(payload)[:200]}")
         return HomeNumResponse.model_validate(payload)
+
+
+_QUOTE_CHARS = dict.fromkeys(map(ord, "\"'`«»“”„‟’ʼ‘′″"), None)
+_PREFIXES = (
+    ("вулиця ", "вул. "), ("проспект ", "просп. "), ("бульвар ", "бульв. "),
+    ("провулок ", "пров. "), ("площа ", "пл. "), ("шосе ", "шосе "),
+)
+
+
+def norm_street(name: str) -> str:
+    """Normalize a street name: case, quotes/apostrophes, spaces, long street-type prefixes."""
+    text = " ".join(name.translate(_QUOTE_CHARS).lower().split())
+    for long, short in _PREFIXES:
+        if text.startswith(long):
+            text = short + text[len(long):]
+            break
+    return text
+
+
+def extract_streets(raw: Any, city: str) -> list[str]:
+    """Street names for `city` from a getStreets payload (flat list or {city: [streets]})."""
+    data = raw.get("streets", raw.get("data", {})) if isinstance(raw, dict) else {}
+    if isinstance(data, list):
+        return [str(x) for x in data if x]
+    if isinstance(data, dict):
+        wanted = city.lower().strip()
+        for key, value in data.items():
+            if str(key).lower().strip() == wanted and isinstance(value, list):
+                return [str(x) for x in value if x]
+    return []
+
+
+def resolve_street(names: list[str], street: str) -> str | None:
+    """Return the exact name from the site list that matches `street` ignoring quotes/case."""
+    wanted = norm_street(street)
+    matches = [n for n in names if norm_street(n) == wanted]
+    return matches[0] if matches else None
+
+
+def suggest_streets(names: list[str], street: str, limit: int = 6) -> list[str]:
+    import difflib
+
+    index = {norm_street(n): n for n in names}
+    close = difflib.get_close_matches(norm_street(street), list(index), n=limit, cutoff=0.6)
+    return [index[c] for c in close]
 
 
 async def make_client(site: str, browser: bool = False) -> Any:
