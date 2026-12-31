@@ -13,15 +13,13 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from curl_cffi import requests as creq
-from curl_cffi.requests import AsyncSession
-
 from dtek_client import DtekClient
-from dtek_client.const import DTEK_SITES
 from dtek_client.models import HomeNumResponse, SlotStatus
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -38,15 +36,30 @@ def flag(name: str) -> bool:
     return os.environ.get(name, "0") == "1"
 
 
-def tg_send(token: str, chat_id: str, text: str) -> None:
-    resp = creq.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-        timeout=20,
+def _post_json(url: str, payload: dict[str, Any], timeout: float) -> tuple[int, str]:
+    """POST JSON with the standard library; follows redirects (302 -> GET), like Apps Script needs."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
-    # Do not print resp.url/request: it contains the bot token.
-    if resp.status_code != 200:
-        raise RuntimeError(f"Telegram API HTTP {resp.status_code}: {resp.text[:200]}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+
+
+def tg_send(token: str, chat_id: str, text: str) -> None:
+    status, body = _post_json(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        {"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+        20,
+    )
+    # Never print the URL: it contains the bot token.
+    if status != 200:
+        raise RuntimeError(f"Telegram API HTTP {status}: {body[:200]}")
 
 
 def _slot_sort_key(key: str) -> tuple[int, str]:
@@ -86,10 +99,13 @@ def _fmt(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def format_slots(slots: dict[str, SlotStatus], labels: dict[str, str]) -> str:
-    """Convert slot statuses into merged time ranges (🔴 outage, 🟡 possible).
+def slots_to_intervals(
+    slots: dict[str, SlotStatus], labels: dict[str, str]
+) -> list[tuple[str, int, int]]:
+    """Convert slot statuses into merged (kind, start_min, end_min) intervals.
 
-    FIRST/MFIRST = first half of the slot, SECOND/MSECOND = second half.
+    kind is "outage" or "maybe". FIRST/MFIRST = first half of the slot,
+    SECOND/MSECOND = second half.
     """
     intervals: list[tuple[str, int, int]] = []
     total = len(slots)
@@ -115,6 +131,12 @@ def format_slots(slots: dict[str, SlotStatus], labels: dict[str, str]) -> str:
             merged[-1][2] = max(merged[-1][2], end)
         else:
             merged.append([kind, start, end])
+    return [(k, a, b) for k, a, b in merged]
+
+
+def format_slots(slots: dict[str, SlotStatus], labels: dict[str, str]) -> str:
+    """Human-readable ranges (🔴 outage, 🟡 possible) for the Telegram message."""
+    merged = slots_to_intervals(slots, labels)
     if not merged:
         return "Відключень не заплановано ✅"
     icons = {"outage": "🔴", "maybe": "🟡"}
@@ -124,31 +146,80 @@ def format_slots(slots: dict[str, SlotStatus], labels: dict[str, str]) -> str:
     )
 
 
+# ── Google Sheet mode: payload in the same shape as the Yasno API ─────────────
+def group_label(group_id: str, names: dict[str, str]) -> str:
+    """"GPV4.1" -> "4.1" (falls back to the display name, then to the raw id)."""
+    for source in (group_id, names.get(group_id, "")):
+        m = re.search(r"(\d+\.\d+)", source)
+        if m:
+            return m.group(1)
+    return group_id
+
+
+def build_gas_payload(resp: HomeNumResponse, secret: str) -> dict[str, Any]:
+    """Build JSON for the Apps Script web app.
+
+    Shape (same as Yasno planned-outages, so the existing sheet code keeps working):
+      {"4.1": {"today": {"date","status","slots":[{"start","end","type"}]}, "tomorrow": {...}}}
+    start/end are minutes from the start of the day; type is "Definite" or "Possible".
+    """
+    if resp.fact is None:
+        raise RuntimeError("DTEK returned no published schedule (fact is empty).")
+    names = resp.preset.sch_names if resp.preset else {}
+    labels = resp.preset.time_zone if resp.preset else {}
+    today_ts = resp.fact.today_ts
+    only = {g.strip() for g in os.environ.get("DTEK_GROUPS", "").split(",") if g.strip()}
+
+    data: dict[str, Any] = {}
+    available: set[str] = set()
+    for ts_str in sorted(resp.fact.days, key=int):
+        ts = int(ts_str)
+        if ts == today_ts:
+            day_key = "today"
+        elif ts == today_ts + 86400:
+            day_key = "tomorrow"
+        else:
+            continue
+        date = datetime.datetime.fromtimestamp(ts, KYIV).date().isoformat()
+        for group_id, slots in resp.fact.days[ts_str].items():
+            label = group_label(group_id, names)
+            available.add(label)
+            if only and label not in only:
+                continue
+            slot_list = [
+                {"start": a, "end": b, "type": "Definite" if kind == "outage" else "Possible"}
+                for kind, a, b in slots_to_intervals(slots, labels)
+            ]
+            data.setdefault(label, {})[day_key] = {
+                "date": date,
+                "status": "ScheduleApplies",
+                "slots": slot_list,
+            }
+    missing = only - set(data)
+    if missing:
+        print(f"WARNING: groups not found in DTEK data: {sorted(missing)}. Available: {sorted(available)}")
+    if not data:
+        raise RuntimeError(f"No groups in the schedule (DTEK_GROUPS={sorted(only)!r}).")
+    return {"source": "dtek-github", "secret": secret, "data": data}
+
+
+def push_to_gas(url: str, payload: dict[str, Any]) -> str:
+    """POST payload to the Apps Script web app. Returns the response text."""
+    status, text = _post_json(url, payload, 60)
+    body = text[:300]
+    # Never print the url/payload: both contain secrets.
+    if status != 200 or '"ok":true' not in body.replace(" ", ""):
+        raise RuntimeError(f"Apps Script web app: HTTP {status}: {body[:150]}")
+    return body
+
+
 async def make_client(site: str) -> Any:
+    """DTEK client. dtek-blackout-client >= 0.2 talks to /ua/ajax directly (no browser)."""
     if flag("DTEK_STUB"):
         from dtek_client.stub_client import StubDtekClient
 
         return StubDtekClient(site)
-
-    from dtek_client.browser_auth import get_cleared_cookies
-
-    base_url, schedule_path = DTEK_SITES[site]  # tuple[str, str]
-    schedule_url = f"{base_url}{schedule_path}"
-    cookies, csrf = await get_cleared_cookies(schedule_url, show_browser=flag("DTEK_SHOW_BROWSER"))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Language": "uk,en;q=0.9",
-        "Origin": base_url,
-        "Referer": schedule_url,
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    }
-    if csrf:
-        headers["X-CSRF-Token"] = csrf
-    session = AsyncSession(timeout=30.0, headers=headers, cookies=cookies, impersonate="chrome120")
-    return DtekClient(site, ajax_url=f"{base_url}/ua/ajax", session=session)
+    return DtekClient(site, timeout=30.0)
 
 
 # ── State (change detection) ──────────────────────────────────────────────────
@@ -183,7 +254,7 @@ def build_message(
     resp: HomeNumResponse, city: str, street: str, house: str
 ) -> tuple[str, dict[str, str]]:
     """Return (message_text, signature). The signature has no timestamps in it."""
-    entry = resp.houses.get(house)
+    entry = resp.find_house(house)
     if entry is None:
         raise RuntimeError(
             f"House {house!r} not found. Available: {', '.join(sorted(resp.houses)[:30])}"
@@ -237,6 +308,28 @@ def build_message(
     return "\n".join(head + sections), sig
 
 
+async def fetch_home_num(site: str, city: str, street: str) -> HomeNumResponse:
+    """Fetch the schedule, retrying with a fresh browser session on WAF/HTTP failures.
+
+    DTEK's WAF sometimes blocks a datacenter IP for a while, so a later attempt can pass.
+    """
+    attempts = max(1, int(os.environ.get("DTEK_ATTEMPTS", "3")))
+    pause = int(os.environ.get("DTEK_RETRY_PAUSE", "45"))
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            client = await make_client(site)
+            async with client:
+                return await client.get_home_num(city, street)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            print(f"Attempt {attempt}/{attempts} failed: {type(exc).__name__}: {exc}", flush=True)
+            if attempt < attempts:
+                await asyncio.sleep(pause)
+    assert last is not None
+    raise last
+
+
 async def main() -> int:
     logging.basicConfig(level=logging.DEBUG if flag("DTEK_DEBUG") else logging.INFO)
     site, city, street, house = (
@@ -247,9 +340,7 @@ async def main() -> int:
     )
     dry_run = flag("DRY_RUN")
 
-    client = await make_client(site)
-    async with client:
-        resp = await client.get_home_num(city, street)  # ONE request: houses + preset + fact
+    resp = await fetch_home_num(site, city, street)  # ONE request: houses + preset + fact
 
     if flag("DTEK_DEBUG"):
         print("update_timestamp:", resp.update_timestamp)
@@ -257,6 +348,19 @@ async def main() -> int:
             print("fact today_ts:", resp.fact.today_ts, "days:", list(resp.fact.days))
         if resp.preset:
             print("time_zone sample:", dict(list(resp.preset.time_zone.items())[:4]))
+
+    gas_url = os.environ.get("GAS_WEBAPP_URL", "")
+    if gas_url:  # Google Sheet mode: the sheet's own script detects changes and notifies
+        payload = build_gas_payload(resp, env("GAS_SECRET"))
+        if dry_run:
+            safe = {**payload, "secret": "***"}
+            print(json.dumps(safe, ensure_ascii=False, indent=1)[:3000])
+            print("[dry-run] nothing sent to Apps Script")
+            return 0
+        push_to_gas(gas_url, payload)
+        groups = ", ".join(sorted(payload["data"]))
+        print(f"Sent to Apps Script. Groups: {groups}")
+        return 0
 
     text, sig = build_message(resp, city, street, house)
     state = load_state()
