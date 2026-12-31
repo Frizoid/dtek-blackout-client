@@ -15,11 +15,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from dtek_client import DtekClient
+from dtek_client.exceptions import DtekBlockedError
 from dtek_client.models import HomeNumResponse, SlotStatus
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -213,12 +215,126 @@ def push_to_gas(url: str, payload: dict[str, Any]) -> str:
     return body
 
 
-async def make_client(site: str) -> Any:
-    """DTEK client. dtek-blackout-client >= 0.2 talks to /ua/ajax directly (no browser)."""
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_FETCH_JS = """
+async ({url, body, csrf}) => {
+  const r = await fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Accept': 'application/json, text/javascript, */*; q=0.01',
+      'X-CSRF-Token': csrf,
+    },
+    body: body,
+  });
+  return {status: r.status, text: await r.text()};
+}
+"""
+
+
+class BrowserDtekClient:
+    """Fetch getHomeNum from inside a real Chromium page (same-origin fetch).
+
+    Used when plain HTTP requests are answered with the Imperva anti-bot challenge:
+    the browser clears the challenge, then the AJAX call is made by the page itself,
+    so the WAF sees a normal browser (TLS fingerprint, cookies, headers).
+    Needs: pip install "dtek-blackout-client[browser]" && playwright install chromium
+    """
+
+    def __init__(self, site: str, show_browser: bool = False) -> None:
+        from dtek_client.const import DTEK_SITES
+
+        self._base_url, self._schedule_path = DTEK_SITES[site]
+        self._show = show_browser
+        self._stack = AsyncExitStack()
+        self._page: Any = None
+        self._csrf: str | None = None
+
+    async def __aenter__(self) -> BrowserDtekClient:
+        try:
+            from playwright.async_api import async_playwright
+            from playwright_stealth import Stealth
+        except ImportError as exc:  # pragma: no cover
+            raise ImportError(
+                'Playwright is not installed. Run: pip install "dtek-blackout-client[browser]" '
+                "and then: playwright install chromium"
+            ) from exc
+        try:
+            pw = await self._stack.enter_async_context(Stealth().use_async(async_playwright()))
+            browser = await pw.chromium.launch(
+                headless=not self._show,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            self._stack.push_async_callback(browser.close)
+            context = await browser.new_context(
+                user_agent=BROWSER_UA, locale="uk-UA", timezone_id="Europe/Kyiv"
+            )
+            self._page = await context.new_page()
+            url = f"{self._base_url}{self._schedule_path}"
+            print("Browser: opening the schedule page...", flush=True)
+            await self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                await self._page.wait_for_selector(
+                    'meta[name="csrf-token"]', state="attached", timeout=90000
+                )
+            except Exception as exc:
+                raise DtekBlockedError(
+                    "Browser could not clear the DTEK anti-bot challenge (no csrf-token meta)."
+                ) from exc
+            self._csrf = await self._page.get_attribute('meta[name="csrf-token"]', "content")
+            print("Browser: challenge cleared, CSRF token found.", flush=True)
+        except BaseException:
+            await self._stack.aclose()
+            raise
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        await self._stack.aclose()
+
+    async def get_home_num(self, city: str, street: str) -> HomeNumResponse:
+        from urllib.parse import urlencode
+
+        from dtek_client.const import FORCE_UPDATE_FACT, METHOD_GET_HOME_NUM
+
+        form = {
+            "method": METHOD_GET_HOME_NUM,
+            "data[0][name]": "city",
+            "data[0][value]": city,
+            "data[1][name]": "street",
+            "data[1][value]": street,
+            "data[2][name]": "updateFact",
+            "data[2][value]": FORCE_UPDATE_FACT,
+        }
+        result = await self._page.evaluate(
+            _FETCH_JS,
+            {"url": f"{self._base_url}/ua/ajax", "body": urlencode(form), "csrf": self._csrf or ""},
+        )
+        status, text = int(result["status"]), str(result["text"])
+        if "_Incapsula_Resource" in text:
+            raise DtekBlockedError("DTEK returned an anti-bot challenge inside the browser.")
+        if status >= 400:
+            raise RuntimeError(f"DTEK AJAX HTTP {status} (browser mode): {text[:120]}")
+        try:
+            payload = json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError(f"DTEK AJAX returned non-JSON: {text[:120]}") from exc
+        if isinstance(payload, dict) and payload.get("result") is False:
+            raise RuntimeError("DTEK AJAX returned result=false.")
+        return HomeNumResponse.model_validate(payload)
+
+
+async def make_client(site: str, browser: bool = False) -> Any:
     if flag("DTEK_STUB"):
         from dtek_client.stub_client import StubDtekClient
 
         return StubDtekClient(site)
+    if browser:
+        return BrowserDtekClient(site, show_browser=flag("DTEK_SHOW_BROWSER"))
     return DtekClient(site, timeout=30.0)
 
 
@@ -309,22 +425,32 @@ def build_message(
 
 
 async def fetch_home_num(site: str, city: str, street: str) -> HomeNumResponse:
-    """Fetch the schedule, retrying with a fresh browser session on WAF/HTTP failures.
+    """Fetch the schedule with retries.
 
-    DTEK's WAF sometimes blocks a datacenter IP for a while, so a later attempt can pass.
+    DTEK_MODE: "http" (plain requests), "browser" (real Chromium), or "auto" (default):
+    start with plain HTTP and switch to the browser if the anti-bot challenge appears.
     """
+    mode = os.environ.get("DTEK_MODE", "auto").lower()
     attempts = max(1, int(os.environ.get("DTEK_ATTEMPTS", "3")))
     pause = int(os.environ.get("DTEK_RETRY_PAUSE", "45"))
+    use_browser = mode == "browser"
     last: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            client = await make_client(site)
+            client = await make_client(site, browser=use_browser)
             async with client:
                 return await client.get_home_num(city, street)
+        except ImportError:
+            raise  # Playwright is missing: retrying will not help
         except Exception as exc:  # noqa: BLE001
             last = exc
-            print(f"Attempt {attempt}/{attempts} failed: {type(exc).__name__}: {exc}", flush=True)
-            if attempt < attempts:
+            label = "browser" if use_browser else "http"
+            print(f"Attempt {attempt}/{attempts} ({label}) failed: {type(exc).__name__}: {exc}", flush=True)
+            switching = mode == "auto" and not use_browser and isinstance(exc, DtekBlockedError)
+            if switching:
+                use_browser = True
+                print("Switching to the real-browser mode.", flush=True)
+            if attempt < attempts and not switching:
                 await asyncio.sleep(pause)
     assert last is not None
     raise last
