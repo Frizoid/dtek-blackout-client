@@ -17,6 +17,10 @@ on:
         description: "Отправить, даже если график не изменился"
         type: boolean
         default: false
+      headless:
+        description: "Chromium без окна (по умолчанию окно под xvfb)"
+        type: boolean
+        default: false
       debug:
         description: "Подробный лог"
         type: boolean
@@ -32,7 +36,7 @@ concurrency:
 jobs:
   notify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
 
@@ -50,7 +54,8 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install "dtek-blackout-client>=0.2.1"
+          pip install "dtek-blackout-client[browser]>=0.2.1"
+          playwright install --with-deps chromium
 
       - name: Run
         env:
@@ -60,12 +65,14 @@ jobs:
           DTEK_CITY: ${{ secrets.DTEK_CITY }}
           DTEK_STREET: ${{ secrets.DTEK_STREET }}
           DTEK_HOUSE: ${{ secrets.DTEK_HOUSE }}
+          DTEK_MODE: browser
+          DTEK_SHOW_BROWSER: ${{ inputs.headless && '0' || '1' }}
           DTEK_STUB: ${{ inputs.stub && '1' || '0' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
           FORCE_SEND: ${{ inputs.force && '1' || '0' }}
           DTEK_DEBUG: ${{ inputs.debug && '1' || '0' }}
           STATE_FILE: .state/last.json
-        run: python scripts/notify.py
+        run: xvfb-run -a python scripts/notify.py
 
       - name: Save last-sent state
         if: always() && hashFiles('.state/last.json') != ''
